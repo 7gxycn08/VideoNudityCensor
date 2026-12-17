@@ -4,5 +4,5 @@ Censor videos using Ai models and GPU-accelerated detection with interactive exc
 
 
 
-<img width="640" height="480" alt="image" src="https://github.com/user-attachments/assets/8d1bfbf6-4fb8-4865-8308-24946affae95" />
+<img width="640" height="480" alt="image" src="https://github.com/user-attachments/assets/d2a1bf6a-89c2-41f0-95cf-ba3d1e60b683" />
 
