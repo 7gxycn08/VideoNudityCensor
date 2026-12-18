@@ -3492,7 +3492,7 @@ class NudityDetector:
         persons = self._detect_yolo(frame)
 
         if not persons:
-            return False, 0.0, "no person"
+            return False, 0.0, "no person", []
 
         for person in persons:
             bbox = person["bbox"]
