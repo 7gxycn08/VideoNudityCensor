@@ -107,6 +107,7 @@ if GPU_BACKEND == "cpu":
              "--query-gpu=name,memory.total",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5,
+            stdin=_spsub.DEVNULL,
             creationflags=(
                 _spsub.CREATE_NO_WINDOW
                 if sys.platform == "win32" else 0))
@@ -841,6 +842,7 @@ class FFmpeg:
         """
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             text=True, creationflags=self._flags())
         self._register(proc)
 
@@ -955,6 +957,7 @@ class FFmpeg:
                 try:
                     subprocess.run(
                         args, capture_output=True, timeout=15,
+                        stdin=subprocess.DEVNULL,
                         creationflags=FFmpeg._flags())
                     break
                 except Exception:
@@ -1013,6 +1016,7 @@ class FFmpeg:
 
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             creationflags=self._flags())
         self._register(proc)
 
@@ -6322,6 +6326,8 @@ class MainWindow(QMainWindow):
     # ── Helpers ──────────────────────────────────────────────
 
     def _log_msg(self, msg, tag="dim"):
+        if not hasattr(self, 'log_text'):
+            return  # ← widget not created yet, skip
         colors = {
             "nude": "#f38ba8",
             "warn": "#f9e2af",
@@ -6690,7 +6696,6 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     win = MainWindow()
-    win.show()
     # Center window on available screen area (excludes taskbar).
     # This fixes positioning when taskbar is at top/left/right.
     try:
@@ -6702,6 +6707,7 @@ def main():
         )
     except Exception:
         pass
+    win.show()
     sys.exit(app.exec())
 
 
@@ -6725,6 +6731,7 @@ def _extract_single_frame(self, input_path, time_sec,
     ]
     subprocess.run(
         cmd, capture_output=True,
+        stdin=subprocess.DEVNULL,
         creationflags=self._flags())
 
 
