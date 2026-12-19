@@ -2490,6 +2490,24 @@ class FFmpeg:
 
         tmp_out = output_path + ".sub_tmp" + out_ext
         r = self.run_cancellable(cmd, cancel=cancel)
+
+        # ── Diagnostic logging to identify failure cause ──
+        if r is None:
+            log_cb(
+                "  [debug] Subtitle mux cancelled or timed out "
+                "(>30s).")
+        elif r.returncode != 0:
+            _err = (r.stderr[-400:] if r.stderr else "no stderr")
+            log_cb(
+                f"  [debug] FFmpeg mux failed (exit {r.returncode}): "
+                f"{_err}")
+        elif not os.path.exists(tmp_out):
+            log_cb("  [debug] Temp file was not created.")
+        elif os.path.getsize(tmp_out) <= 1024:
+            _sz = os.path.getsize(tmp_out)
+            log_cb(
+                f"  [debug] Temp file too small ({_sz} bytes).")
+
         if (r is not None and r.returncode == 0
                 and os.path.exists(tmp_out)
                 and os.path.getsize(tmp_out) > 1024):
@@ -2499,8 +2517,8 @@ class FFmpeg:
                     f"  Muxed {len(sub_codecs)} subtitle track(s) "
                     f"into output.")
                 return
-            except OSError:
-                pass
+            except OSError as e:
+                log_cb(f"  [debug] os.replace failed: {e}")
 
         # Clean up on failure
         try:
@@ -4234,10 +4252,10 @@ class ReviewItem(QFrame):
           1. Run secondary NudeNet detection on the *unblurred* image
              to find precise body-part bounding boxes.
           2. Merge with any primary-model boxes already on the hit.
-          3. If body parts were found → blur ONLY those regions at
-             full strength (slider has no effect).
-          4. If nothing was found → fall back to whole-frame blur
-             controlled by the slider value.
+          3. A whole-frame fallback region is ALWAYS applied so the
+             full-screen blur stays present, controlled by the slider.
+          4. Precise body-part regions are additionally blurred on top,
+             also scaled by the slider strength.
 
         When done the result is delivered to _on_blur_done which
         converts it back to a QPixmap and sets it on the thumbnail.
@@ -4271,10 +4289,13 @@ class ReviewItem(QFrame):
         has_precise = len(precise_regions) > 0
         
         # ── Step 3: decide blur strategy ────────────────────
-        fallback_region = None
-        if not has_precise:
-            h, w = img_rgb.shape[:2]
-            fallback_region = (0, 0, w, h)
+        # ALWAYS include a whole-frame fallback region so the
+        # full-screen blur is present alongside the precise
+        # body-part blurs.  Both are scaled by the slider value,
+        # so lowering/raising the slider affects BOTH the full
+        # screen blur and the secondary (body part) blurs.
+        h, w = img_rgb.shape[:2]
+        fallback_region = (0, 0, w, h)
         
         # Use slider value for all blur operations (both precise and fallback)
         # This allows the blur strength slider to work with best.onnx detections too
@@ -4705,7 +4726,7 @@ class _BlurWorker(QThread):
                     else:
                         img_bgr[sy1:sy2, sx1:sx2] = blurred
             
-            # Apply fallback region - affected by strength slider
+            # Apply fallback region - always applied so full-screen blur stays
             if self._fallback_region is not None:
                 x1, y1, x2, y2 = self._fallback_region
                 
