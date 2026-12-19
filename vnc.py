@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Video Nudity Censor v4.1
+Video Nudity Censor v4.2
 =========================
 GPU-accelerated detection with interactive exclusion dialog.
 Strip-based censoring preserves quality on clean parts.
@@ -4091,8 +4091,10 @@ class ReviewItem(QFrame):
             return
 
         self.decision = censor
-        self._sync_buttons()
-        self._paint_state()
+        # Use QTimer.singleShot to defer UI updates to the next event loop iteration
+        # This prevents blocking the main thread when buttons are pressed rapidly
+        QTimer.singleShot(0, self._sync_buttons)
+        QTimer.singleShot(0, self._paint_state)
         self.changed.emit(self)
     
     def toggle_blur(self):
@@ -4274,12 +4276,12 @@ class ReviewItem(QFrame):
             h, w = img_rgb.shape[:2]
             fallback_region = (0, 0, w, h)
         
-        # Precise regions always get full strength.
-        # The slider only affects the whole-frame fallback.
-        effective_strength = 1.0 if has_precise else self._blur_strength
+        # Use slider value for all blur operations (both precise and fallback)
+        # This allows the blur strength slider to work with best.onnx detections too
+        effective_strength = self._blur_strength
         
         # Skip entirely if no work to do
-        if not has_precise and effective_strength <= 0:
+        if effective_strength <= 0:
             return
         
         self._blur_worker = _BlurWorker(self)
@@ -4666,7 +4668,7 @@ class _BlurWorker(QThread):
             img_bgr = cv2.cvtColor(self._src_array, cv2.COLOR_RGB2BGR)
             h, w = img_bgr.shape[:2]
             
-            # Apply precise detection regions - ALWAYS full blur (3 passes)
+            # Apply precise detection regions - strength controlled by slider
             for x1, y1, x2, y2 in self._precise_regions:
                 if self._cancelled:
                     self.done.emit(None)
@@ -4686,14 +4688,22 @@ class _BlurWorker(QThread):
                 roi = img_bgr[sy1:sy2, sx1:sx2]
                 if roi.size > 0:
                     blurred = roi.copy()
-                    # Always 3 passes for precise detection regions
-                    for _ in range(3):
+                    # Number of passes scales with strength (same as fallback)
+                    passes = max(1, int(round(3 * self._strength)))
+                    for _ in range(passes):
                         if self._cancelled:
                             self.done.emit(None)
                             return
                         blurred = cv2.GaussianBlur(blurred, ksize, 0)
                     
-                    img_bgr[sy1:sy2, sx1:sx2] = blurred
+                    # Blend with original based on strength (same as fallback)
+                    if self._strength < 1.0:
+                        blended = cv2.addWeighted(
+                            roi, 1.0 - self._strength,
+                            blurred, self._strength, 0)
+                        img_bgr[sy1:sy2, sx1:sx2] = blended
+                    else:
+                        img_bgr[sy1:sy2, sx1:sx2] = blurred
             
             # Apply fallback region - affected by strength slider
             if self._fallback_region is not None:
@@ -4865,13 +4875,15 @@ class BatchReviewDialog(QDialog):
         bar.addWidget(QLabel("Blur:"))
         self.blur_strength_slider = QSlider(Qt.Horizontal)
         self.blur_strength_slider.setRange(0, 100)
-        self.blur_strength_slider.setSingleStep(1)  # Ensure precise 1% increments
+        self.blur_strength_slider.setSingleStep(1)  # Precise 1% increments with arrow keys
+        self.blur_strength_slider.setPageStep(1)    # Page step = 1 for precise control (prevents jumping by 9 or 10)
         self.blur_strength_slider.setValue(90)
         self.blur_strength_slider.setFixedWidth(90)
         self.blur_strength_slider.setToolTip(
-            "Reduce blur strength for images that are already fully blurred")
+            "Blur intensity: 0% = no blur, 100% = fully blurred")
         self.blur_strength_slider.valueChanged.connect(self._on_blur_strength_changed)
         bar.addWidget(self.blur_strength_slider)
+        # Label shows percentage: 0% = no blur, 100% = full blur
         self.blur_strength_label = QLabel("90%")
         self.blur_strength_label.setStyleSheet("color:#6c7086; font-size:11px;")
         bar.addWidget(self.blur_strength_label)
@@ -5086,6 +5098,8 @@ class BatchReviewDialog(QDialog):
                 self._apply_blur_strength)
         
         # Store pending value and start debounce (150ms)
+        # Invert: slider 100 = full blur (1.0), slider 0 = no blur (0.0)
+        # Already correct as-is: value/100 gives 0.0 to 1.0
         self._pending_blur_strength = value / 100.0
         self._blur_debounce_timer.start(150)
     
@@ -5094,15 +5108,11 @@ class BatchReviewDialog(QDialog):
         strength = getattr(self, '_pending_blur_strength', 1.0)
         
         for item in self._items:
-            # Skip items that have precise detection boxes —
-            # those are always fully blurred regardless of slider
-            has_precise = any(
-                len(bb) >= 6 for bb in getattr(item.hit, 'bounding_boxes', []))
-            
+            # Update blur strength for all items (works with both precise and fallback blur)
             item.set_blur_strength(strength)
             
-            # Only re-blur fallback items (no precise detection)
-            if not has_precise and item._is_blurred and item._src is not None:
+            # Re-blur any blurred items to reflect the new strength
+            if item._is_blurred and item._src is not None:
                 item._refresh_thumb()
 
     # ── preview size ────────────────────────────────────────
@@ -5863,7 +5873,7 @@ class MainWindow(QMainWindow):
         self._probe_signal.connect(self._on_probe)
 
     def _setup_ui(self):
-        self.setWindowTitle("Video Nudity Censor v4.1")
+        self.setWindowTitle("Video Nudity Censor v4.2")
         _icon_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "Resources", "main.png")
@@ -5991,7 +6001,7 @@ class MainWindow(QMainWindow):
             "font-size:19px; font-weight:bold; color:#89b4fa;")
         header.addWidget(title)
 
-        ver = QLabel("v4.1")
+        ver = QLabel("v4.2")
         ver.setStyleSheet("color:#6c7086; font-size:11px;")
         header.addWidget(ver)
         header.addStretch()
