@@ -35,6 +35,96 @@ from PySide6.QtGui import QIcon
 # so maximize/restore never leaves stale pixels behind.
 os.environ.setdefault("QT_QPA_PLATFORM", "windows:nomixedblur")
 
+# ── Auto-switch .venv for the detected GPU (ONNX Runtime) ────
+# onnxruntime-gpu and onnxruntime-directml are mutually exclusive
+# (both ship the `onnxruntime` package), so a single .venv can only
+# have one. On launch, detect the GPU and swap the package if it
+# does not match, then re-exec so the new provider is loaded.
+# Torch is untouched: there are no Windows ROCm wheels, so on
+# Windows/AMD torch runs on CPU and DirectML covers ONNX; on
+# Linux a ROCm torch build is auto-detected by the code below.
+def _auto_switch_env_for_gpu():
+    if os.environ.get("VNC_AUTO_SWITCH_DONE"):
+        return  # already switched this launch
+    _packaged = getattr(sys, "frozen", False) or "__compiled__" in globals()
+    if not _packaged and (sys.prefix == sys.base_prefix
+                          or not sys.argv
+                          or not sys.argv[0].endswith(".py")):
+        return  # dev mode: only re-exec real venv script launches
+    _kw = {"capture_output": True, "text": True,
+           "stdin": subprocess.DEVNULL, "timeout": 15,
+           "creationflags": (subprocess.CREATE_NO_WINDOW
+                             if sys.platform == "win32" else 0)}
+    def _run(cmd):
+        try:
+            return subprocess.run(cmd, **_kw)
+        except Exception:
+            return None
+    # Which GPU? NVIDIA wins on hybrid systems.
+    desired = None
+    _r = _run(["nvidia-smi", "-L"])
+    if _r and _r.returncode == 0 and "NVIDIA" in _r.stdout:
+        desired = "nvidia"
+    elif sys.platform == "win32":
+        _r = _run(["powershell", "-NoProfile", "-Command",
+                   "if (Get-CimInstance Win32_VideoController "
+                   "| Where-Object { $_.Name -match 'AMD|Radeon' }) "
+                   "{ exit 0 } else { exit 1 }"])
+        if _r and _r.returncode == 0:
+            desired = "amd"
+    if not desired:
+        return
+    def _providers_of(py):
+        _r = _run([py, "-c",
+                   "import onnxruntime as o; "
+                   "print(','.join(o.get_available_providers()))"])
+        return _r.stdout.strip() if _r and _r.returncode == 0 else ""
+    def _matches(providers):
+        return ((desired == "nvidia" and "CUDAExecutionProvider" in providers)
+                or (desired == "amd" and ("DmlExecutionProvider" in providers
+                                           or "DirectMLExecutionProvider" in providers)))
+    if _packaged:
+        # No pip/venv inside a Nuitka build — the ORT provider set is
+        # baked in at build time. If a matching venv sits next to the
+        # exe, relaunch into it instead; otherwise keep the bundle.
+        _script = (sys.argv[0] if sys.argv and sys.argv[0].endswith(".py")
+                   else os.path.join(os.path.dirname(os.path.abspath(__file__)), "vnc.py"))
+        for _venv in ((".venv", ".venv-amd") if desired == "nvidia"
+                      else (".venv-amd", ".venv")):
+            _py = os.path.join(os.path.dirname(sys.executable), _venv,
+                               "Scripts" if sys.platform == "win32" else "bin",
+                               "python.exe" if sys.platform == "win32" else "python")
+            if os.path.isfile(_py) and os.path.abspath(_py) != os.path.abspath(sys.executable):
+                if _matches(_providers_of(_py)):
+                    print(f"[vnc] {desired.upper()} GPU detected — "
+                          f"relaunching in {_venv}...")
+                    os.environ["VNC_AUTO_SWITCH_DONE"] = "1"
+                    os.execv(_py, [_py, _script, *sys.argv[1:]])
+        return
+    providers = _providers_of(sys.executable)
+    if _matches(providers):
+        return
+    print(f"[vnc] {desired.upper()} GPU detected — preparing .venv "
+          f"(current ORT providers: {providers or 'unknown'})...")
+    _pip = [sys.executable, "-m", "pip"]
+    if desired == "amd":
+        _run(_pip + ["uninstall", "-y", "onnxruntime-gpu"])
+        # --force-reinstall: uninstalling the other build leaves stale
+        # onnxruntime files that corrupt a plain install.
+        _r = _run(_pip + ["install", "--force-reinstall", "--no-deps",
+                          "onnxruntime-directml==1.24.4"])
+    else:
+        _run(_pip + ["uninstall", "-y", "onnxruntime-directml"])
+        _r = _run(_pip + ["install", "--force-reinstall", "--no-deps",
+                          "onnxruntime-gpu==1.26.0"])
+    if not (_r and _r.returncode == 0):
+        print("[vnc] Auto-switch failed — continuing with current environment.")
+        return
+    os.environ["VNC_AUTO_SWITCH_DONE"] = "1"
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+_auto_switch_env_for_gpu()
+
 # ── Fix: ensure torch CUDA DLLs are discoverable ─────────
 # onnxruntime-gpu and opencv CUDA both need cublasLt etc.
 # which live inside torch/lib but are not on PATH by default.
@@ -61,25 +151,39 @@ try:
 except Exception:
     CV2_CUDA = False
 
-# ── Torch / CUDA / MPS detection ──────────────────────────────
+# ── Torch / CUDA / ROCm(HIP) / MPS detection ──────────────────
+# ROCm PyTorch exposes the *same* torch.cuda.* API (HIP is aliased
+# onto it) and reports torch.version.hip instead of .cuda, so one
+# code path serves NVIDIA and AMD — only the backend flag differs.
 torch = None
-TORCH_CUDA = False
+TORCH_CUDA = False    # NVIDIA CUDA build
+TORCH_ROCM = False    # AMD ROCm/HIP build (torch.cuda API, HIP backend)
 TORCH_MPS = False
+TORCH_ACCEL = False   # TORCH_CUDA or TORCH_ROCM: torch can use a GPU
 GPU_NAME = ""
 GPU_VRAM = 0          # bytes
-GPU_BACKEND = "cpu"   # "cuda" | "mps" | "cpu"
+GPU_BACKEND = "cpu"   # "cuda" | "rocm" | "mps" | "cpu"
 GPU_DIAGNOSTIC = ""
 
 try:
     import torch
 
     if torch.cuda.is_available():
-        TORCH_CUDA = True
-        GPU_BACKEND = "cuda"
+        _hip = getattr(torch.version, "hip", None)
+        _is_amd = bool(_hip) or "amd" in (
+            torch.cuda.get_device_name(0) if torch.cuda.device_count() else ""
+        ).lower()
+        if _is_amd:
+            TORCH_ROCM = True
+            GPU_BACKEND = "rocm"
+        else:
+            TORCH_CUDA = True
+            GPU_BACKEND = "cuda"
+        TORCH_ACCEL = True
         try:
             GPU_NAME = torch.cuda.get_device_name(0)
         except Exception:
-            GPU_NAME = "NVIDIA GPU"
+            GPU_NAME = "AMD GPU (ROCm)" if TORCH_ROCM else "NVIDIA GPU"
         # Correct attribute is `total_memory`, NOT `total_mem`.
         try:
             GPU_VRAM = int(
@@ -90,16 +194,99 @@ try:
     if (hasattr(torch.backends, "mps")
             and torch.backends.mps.is_available()):
         TORCH_MPS = True
-        if not TORCH_CUDA:
+        if not TORCH_ACCEL:
             GPU_BACKEND = "mps"
             GPU_NAME = "Apple MPS (Metal)"
 
 except ImportError:
     pass
 
+# ── AMD fallback: ROCm torch absent but an AMD GPU is present ──
+# onnxruntime-directml can still accelerate ONNX (YOLO/NudeNet) on
+# any DirectX-12 GPU incl. AMD, and ffmpeg *_amf encoders can still
+# accelerate re-encoding — only the PyTorch VLM/YOLO-torch path is CPU.
+if GPU_BACKEND == "cpu" and sys.platform == "win32":
+    try:
+        import subprocess as _spsub
+        _amd_name = ""
+        for _cmd in (["rocm-smi", "--showproductname"],
+                     ["powershell", "-NoProfile", "-Command",
+                      "Get-CimInstance Win32_VideoController "
+                      "| Where-Object { $_.Name -match 'AMD|Radeon' } "
+                      "| Select-Object -First 1 -ExpandProperty Name"]):
+            try:
+                _r = _spsub.run(_cmd, capture_output=True, text=True,
+                                timeout=8, stdin=_spsub.DEVNULL,
+                                creationflags=_spsub.CREATE_NO_WINDOW)
+            except Exception:
+                continue
+            if _r.returncode == 0 and _r.stdout.strip():
+                for _line in _r.stdout.splitlines():
+                    if "Radeon" in _line or "AMD" in _line:
+                        _amd_name = _line.split(":", 1)[-1].strip()
+                        break
+                if _amd_name:
+                    break
+        if _amd_name:
+            GPU_NAME = _amd_name
+            GPU_DIAGNOSTIC = (
+                f"Found '{_amd_name}' but PyTorch has no ROCm support.\n"
+                f"ONNX models will use DirectML if onnxruntime-directml "
+                f"is installed, and encoding will use AMD AMF.\n"
+                f"For full GPU acceleration (YOLO/VLM) reinstall torch "
+                f"for ROCm, e.g.:\n"
+                f"  pip install torch torchvision --index-url "
+                f"https://download.pytorch.org/whl/rocm6.3")
+    except Exception:
+        pass
+
+# ONNX Runtime provider availability (probed once; ORT is imported
+# lazily by the detectors, so do not import it here on non-ONNX runs).
+ORT_PROVIDERS_AVAILABLE = []
+try:
+    import onnxruntime as _ort_probe
+    ORT_PROVIDERS_AVAILABLE = list(_ort_probe.get_available_providers())
+except Exception:
+    pass
+# Provider name differs by ORT build: 1.24+ uses "DmlExecutionProvider".
+# NOTE: onnxruntime-gpu and onnxruntime-directml are mutually exclusive
+# (both ship the `onnxruntime` package) — install the directml build
+# on AMD-only machines, the gpu build on NVIDIA machines.
+ORT_DIRECTML = any(p in ("DmlExecutionProvider", "DirectMLExecutionProvider")
+                   for p in ORT_PROVIDERS_AVAILABLE)
+
+def get_ort_providers():
+    """ONNX Runtime providers, best-first.
+
+    CUDA (NVIDIA) > DirectML (AMD/Intel/NVIDIA on Windows, via
+    onnxruntime-directml — the AMD ONNX path; ROCm has no ORT
+    provider) > CPU. Callers must fall back to CPU-only on failure
+    (quantized graphs often reject GPU providers).
+    """
+    providers = []
+    if TORCH_CUDA:
+        providers.append("CUDAExecutionProvider")
+    if ORT_DIRECTML:
+        providers.append(next(p for p in ORT_PROVIDERS_AVAILABLE
+                              if p in ("DmlExecutionProvider",
+                                       "DirectMLExecutionProvider")))
+    providers.append("CPUExecutionProvider")
+    return providers
+
+def make_ort_session(path, **kwargs):
+    """InferenceSession with GPU providers, CPU fallback on error."""
+    import onnxruntime as ort
+    try:
+        return ort.InferenceSession(path, providers=get_ort_providers(), **kwargs)
+    except Exception:
+        return ort.InferenceSession(path, providers=["CPUExecutionProvider"], **kwargs)
+
+def is_ort_gpu_active(session) -> bool:
+    return any(p != "CPUExecutionProvider" for p in session.get_providers())
+
 # ── Fallback: detect NVIDIA driver via nvidia-smi ─────────────
 # Useful when torch is CPU-only but a GPU is present.
-if GPU_BACKEND == "cpu":
+if GPU_BACKEND == "cpu" and not GPU_NAME:
     try:
         import subprocess as _spsub
         _r = _spsub.run(
@@ -160,25 +347,40 @@ SUPPORTED_INPUT = (
 
 # ── Codec-to-encoder mapping for hardware acceleration ─────────
 # Maps input codec names to the best available encoder.
-# When TORCH_CUDA is True, NVENC variants are preferred.
-_H264_HW_ENCODERS = ["h264_nvenc", "libx264"]
-_HEVC_HW_ENCODERS = ["hevc_nvenc", "libx265"]
-_AV1_HW_ENCODERS = ["av1_nvenc", "libsvtav1", "libaom-av1"]
-_VP9_HW_ENCODERS = ["vp9_nvenc", "libvpx-vp9"]
+# Backend → hw encoder family. AMF covers H.264/HEVC/AV1 only
+# (no VP9 AMF in current ffmpeg builds → VP9 falls back to software).
+_ENCODER_FAMILY = {"cuda": "nvenc", "rocm": "amf", "mps": None, "cpu": None}
+_FFMPEG_ENCODERS_CACHE = None
 
-# Codec name → (hw_encoder, sw_encoder, container_hint)
-_CODEC_ENCODER_MAP = {
-    "h264":   ("h264_nvenc",  "libx264"),
-    "avc":    ("h264_nvenc",  "libx264"),
-    "hevc":   ("hevc_nvenc",  "libx265"),
-    "h265":   ("hevc_nvenc",  "libx265"),
-    "vp9":    ("vp9_nvenc",   "libvpx-vp9"),
-    "av1":    ("av1_nvenc",   "libsvtav1"),
-    "mpeg4":  ("h264_nvenc",  "libx264"),
-    "mpeg2":  ("h264_nvenc",  "libx264"),
-    "vc1":    ("h264_nvenc",  "libx264"),
-    "prores": ("h264_nvenc",  "libx264"),
+def _ffmpeg_encoders():
+    """Set of encoder names this ffmpeg build supports (cached)."""
+    global _FFMPEG_ENCODERS_CACHE
+    if _FFMPEG_ENCODERS_CACHE is None:
+        _FFMPEG_ENCODERS_CACHE = set()
+        try:
+            _r = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                                capture_output=True, text=True, timeout=10,
+                                stdin=subprocess.DEVNULL,
+                                creationflags=(subprocess.CREATE_NO_WINDOW
+                                               if sys.platform == "win32" else 0))
+            for _l in _r.stdout.splitlines():
+                _parts = _l.split()
+                if len(_parts) >= 2 and _parts[0].startswith("V"):
+                    _FFMPEG_ENCODERS_CACHE.add(_parts[1])
+        except Exception:
+            pass
+    return _FFMPEG_ENCODERS_CACHE
+
+_CODEC_SW_ENCODER = {
+    "h264": "libx264", "avc": "libx264", "hevc": "libx265",
+    "h265": "libx265", "vp9": "libvpx-vp9", "av1": "libsvtav1",
+    "mpeg4": "libx264", "mpeg2": "libx264", "vc1": "libx264",
+    "prores": "libx264",
 }
+_HW_ENCODER_PREFIX = {"h264": "h264", "avc": "h264", "hevc": "hevc",
+                      "h265": "hevc", "vp9": "vp9", "av1": "av1",
+                      "mpeg4": "h264", "mpeg2": "h264", "vc1": "h264",
+                      "prores": "h264"}
 
 # Codecs that can be stream-copied without re-encoding.
 _COPYABLE_CODECS = {"h264", "hevc", "avc", "hevc_nvenc", "h264_nvenc",
@@ -186,18 +388,20 @@ _COPYABLE_CODECS = {"h264", "hevc", "avc", "hevc_nvenc", "h264_nvenc",
 
 
 def _pick_encoder(input_codec: str, prefer_hw: bool = True):
-    """Return (encoder_name, is_hw) for the given input codec."""
+    """Return (encoder_name, is_hw) for the given input codec.
+
+    Prefers NVENC on CUDA, AMF on ROCm/AMD (detected via rocm-smi /
+    Win32_VideoController even when torch is CPU-only), and verifies
+    the encoder actually exists in this ffmpeg build before using it.
+    """
     codec_lower = (input_codec or "").lower().strip()
-    pair = _CODEC_ENCODER_MAP.get(codec_lower)
-    if pair:
-        hw_enc, sw_enc = pair
-        if prefer_hw and TORCH_CUDA:
+    sw_enc = _CODEC_SW_ENCODER.get(codec_lower, "libx264")
+    family = _ENCODER_FAMILY.get(GPU_BACKEND)
+    if prefer_hw and family:
+        hw_enc = f"{_HW_ENCODER_PREFIX.get(codec_lower, 'h264')}_{family}"
+        if hw_enc in _ffmpeg_encoders():
             return hw_enc, True
-        return sw_enc, False
-    # Unknown codec — fall back to H.264 (widest compatibility).
-    if prefer_hw and TORCH_CUDA:
-        return "h264_nvenc", True
-    return "libx264", False
+    return sw_enc, False
 
 
 def _pick_container(input_codec: str, preferred_ext: str = ".mkv") -> str:
@@ -212,6 +416,14 @@ def _pick_container(input_codec: str, preferred_ext: str = ".mkv") -> str:
 CENSOR_COLORS = {
     "Remove (cut out)": "__remove__",
 }
+
+# All bundled models live under <vnc dir>/models/ :
+#   models/*.pt, *.onnx            single-file models
+#   models/Qwen/                   Qwen2.5-VL-7B (multi-file)
+#   models/QwenSmall/              Qwen2.5-VL-3B (multi-file)
+#   models/TinyLLaVA-Phi-2-SigLIP-3.1B/   TinyLLaVA (multi-file)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODELS_DIR = os.path.join(BASE_DIR, "models")
 
 MODELS = [
     "erax_nsfw_yolo11m.pt",
@@ -382,22 +594,34 @@ def get_vram_gb() -> float:
 
 
 def get_device() -> str:
-    """Return best available device string for YOLO."""
-    if TORCH_CUDA:
-        return "0"           # CUDA device 0
+    """Return best available device string for YOLO.
+
+    "0" works for both CUDA and ROCm (ultralytics maps it onto
+    torch device 0; ROCm torch exposes the same cuda API).
+    """
+    if TORCH_ACCEL:
+        return "0"
     if TORCH_MPS:
-        return "mps"         # Apple Silicon
+        return "mps"
+    return "cpu"
+
+def get_torch_device() -> str:
+    """torch device string. ROCm reuses "cuda:0" (HIP alias)."""
+    if TORCH_ACCEL:
+        return "cuda:0"
+    if TORCH_MPS:
+        return "mps"
     return "cpu"
 
 
 def get_device_label() -> str:
     """Human-readable GPU status for the GUI badge."""
-    if TORCH_CUDA:
-        name = GPU_NAME or "NVIDIA GPU"
+    if TORCH_ACCEL:
+        name = GPU_NAME or ("AMD GPU (ROCm)" if TORCH_ROCM else "NVIDIA GPU")
         vram = get_vram_gb()
         if vram > 0:
             name += f" \u00b7 {vram:.1f} GB VRAM"
-        return f"GPU CUDA \u2014 {name}"
+        return f"GPU {'ROCm/HIP (AMD)' if TORCH_ROCM else 'CUDA'} \u2014 {name}"
     if TORCH_MPS:
         return "GPU \u2014 Apple MPS (Metal)"
     if GPU_DIAGNOSTIC:
@@ -419,9 +643,11 @@ def get_device_tooltip() -> str:
         lines.append(f"torch   : {torch.__version__}")
         lines.append(
             f"cuda    : {torch.version.cuda or 'unavailable'}")
+        lines.append(f"hip/rocm: {getattr(torch.version, 'hip', None) or 'unavailable'}")
     else:
         lines.append("torch   : NOT INSTALLED")
-    lines.append(f"OpenCV CUDA: {'yes' if CV2_CUDA else 'no'}")
+    lines.append(f"OpenCV CUDA: {'yes' if CV2_CUDA else 'no'}  (no OpenCV HIP/ROCm build exists; CPU path used on AMD)")
+    lines.append(f"ORT providers: {', '.join(ORT_PROVIDERS_AVAILABLE) or '(unknown)'}")
     if GPU_DIAGNOSTIC:
         lines.append("")
         lines.append(GPU_DIAGNOSTIC)
@@ -463,7 +689,8 @@ def get_optimal_imgsz(device: str, vram_gb: float = 0.0) -> int:
 class GPUPipeline:
     """
     OpenCV CUDA-accelerated skin/clothing masks.
-    Falls back to CPU if CUDA not available.
+    Falls back to CPU if CUDA not available (incl. all AMD/ROCm
+    systems — no OpenCV HIP build exists).
     """
 
     def __init__(self):
@@ -1374,15 +1601,27 @@ class FFmpeg:
         args = ["-c:v", encoder]
 
         if is_hw:
-            # NVENC: constant quantiser, highest quality preset.
-            if "hevc" in encoder or "h265" in encoder:
-                args += ["-rc", "constqp", "-qp", "14"]
-            elif "av1" in encoder:
-                args += ["-rc", "constqp", "-qp", "18"]
+            if encoder.endswith("_amf"):
+                # AMD AMF: constant-QP rate control ("cqp", per-frame
+                # QP options) — "constqp"/"-qp" are NVENC-only.
+                _qp = ("18" if "av1" in encoder else
+                       "14" if ("hevc" in encoder or "h265" in encoder)
+                       else "12")
+                args += ["-rc", "cqp",
+                         "-qp_i", _qp, "-qp_p", _qp, "-qp_b", _qp]
+                args += ["-quality", "high_quality"]
+                if "h264" in encoder:
+                    # AMF H.264 has no 10-bit mode (HEVC/AV1 do).
+                    args += ["-pix_fmt", "yuv420p"]
             else:
-                # h264_nvenc or vp9_nvenc
-                args += ["-rc", "constqp", "-qp", "12"]
-            args += ["-preset", "p7"]  # slowest = best quality
+                # NVENC: constant quantiser, highest quality preset.
+                if "hevc" in encoder or "h265" in encoder:
+                    args += ["-rc", "constqp", "-qp", "14"]
+                elif "av1" in encoder:
+                    args += ["-rc", "constqp", "-qp", "18"]
+                else:
+                    args += ["-rc", "constqp", "-qp", "12"]
+                args += ["-preset", "p7"]  # slowest = best quality
         else:
             # Software encoders
             if "x264" in encoder or "x265" in encoder:
@@ -1416,7 +1655,16 @@ class FFmpeg:
             return [{"start": 0, "end": duration,
                      "censored": False}]
 
-        sorted_segs = sorted(segments, key=lambda s: s.start)
+        # Padding in _build_segments can push a segment past EOF
+        # (last hit + interval + padding); clamp to [0, duration] and
+        # drop segments that become empty, or ffmpeg gets -t > duration
+        # and a KEEP strip can be built backwards.
+        sorted_segs = []
+        for seg in sorted(segments, key=lambda s: s.start):
+            clamped = CensorSegment(max(0.0, seg.start),
+                                    min(duration, seg.end))
+            if clamped.end > clamped.start + 0.01:
+                sorted_segs.append(clamped)
         merged = []
         for seg in sorted_segs:
             if merged and seg.start <= merged[-1].end + 0.05:
@@ -1486,17 +1734,13 @@ class FFmpeg:
             short = shorthand.get(ct, ct)
             disp = s.get("disposition", {})
             # Skip attached pictures (embedded cover art / thumbnails)
+            n = type_counters.get(short, 0)
+            type_counters[short] = n + 1  # always advance: 0:a:N counts skipped streams too
             if disp.get("attached_pic", 0):
                 continue
-            # Skip raw data streams — MKV cannot mux them.
-            # Many MP4 files contain bin_data/text streams that
-            # ffprobe reports as codec_type="data" but are actually
-            # subtitle-like; ffmpeg refuses to write them to Matroska.
             if ct == "data":
                 continue
-            n = type_counters.get(short, 0)
             map_args.extend(["-map", f"0:{short}:{n}"])
-            type_counters[short] = n + 1
         # If no streams were found, fall back to mapping everything
         if not map_args:
             map_args = ["-map", "0"]
@@ -1910,6 +2154,7 @@ class FFmpeg:
             self.ffmpeg, "-hide_banner", "-loglevel", "warning",
             "-f", "concat", "-safe", "0",
             "-i", concat_file,
+            "-map", "0",
             "-c", "copy",
             "-map_metadata", "0",
         ] + extra_mux + [
@@ -1943,6 +2188,7 @@ class FFmpeg:
             self.ffmpeg, "-hide_banner", "-loglevel", "warning",
             "-f", "concat", "-safe", "0",
             "-i", concat_file,
+            "-map", "0",
         ] + enc_args + [
             "-c:a", "copy",
             "-map_metadata", "0",
@@ -1976,6 +2222,7 @@ class FFmpeg:
                 "-loglevel", "warning",
                 "-f", "concat", "-safe", "0",
                 "-i", concat_file,
+                "-map", "0",
             ] + enc_args_sw + [
                 "-c:a", "copy",
                 "-map_metadata", "0",
@@ -2076,7 +2323,7 @@ class FFmpeg:
     # correct alignment at each cut boundary using cross-correlation
     # of full-file energy profiles.
     #
-    # This automatically accounts for ANY padding value (0–5 s) because
+    # This automatically accounts for ANY padding value (0–20 s) because
     # we measure the actual drift at real cut points rather than
     # computing it theoretically.
 
@@ -2236,7 +2483,7 @@ class FFmpeg:
              shift.  Otherwise trust the measured map.
 
         This approach:
-          - Automatically accounts for ANY padding value (0–5 s) because
+          - Automatically accounts for ANY padding value (0–20 s) because
             it measures actual audio alignment rather than computing it.
           - Is robust: falls back to measured durations when voice detection
             is unreliable (short files, no speech, low confidence).
@@ -2389,8 +2636,7 @@ class FFmpeg:
 
         # Per-type counters so we can reference 0:s:0, 0:s:1 …
         results = []
-        sub_idx = 0
-        for s in sub_streams:
+        for sub_idx, s in enumerate(sub_streams):
             codec = (s.get("codec_name") or "").lower()
             if codec in self._BITMAP_SUB_CODECS:
                 continue  # bitmap — cannot remap text events
@@ -2406,6 +2652,7 @@ class FFmpeg:
                 "error",
                 "-i", str(input_path),
                 "-map", f"0:s:{sub_idx}",
+                "-c:s", "ass" if codec in ("ass", "ssa") else "subrip",
                 "-y", out_path,
             ]
             r = self.run_cancellable(cmd, cancel=cancel)
@@ -2413,7 +2660,6 @@ class FFmpeg:
                     and os.path.exists(out_path)
                     and os.path.getsize(out_path) > 0):
                 results.append(out_path)
-            sub_idx += 1
 
         return results
 
@@ -2823,7 +3069,7 @@ class FFmpeg:
                         f"— skipping.")
                     continue
             else:
-                sub_codec = "srt"
+                sub_codec = "subrip"
 
             # Add the subtitle file as an input and map it
             cmd += ["-i", str(sub_path)]
@@ -2836,9 +3082,10 @@ class FFmpeg:
                 "  [warn] No compatible subtitle tracks to mux.")
             return
 
-        cmd += map_args + [
-            "-c", "copy",          # copy video + audio
-            "-c:s", ",".join(sub_codecs),
+        codec_args=[]
+        for _i,_c in enumerate(sub_codecs):
+            codec_args += [f"-c:s:{_i}", _c]
+        cmd += map_args + ["-c", "copy"] + codec_args + [
             "-y", output_path + ".sub_tmp" + out_ext,
         ]
 
@@ -2898,12 +3145,10 @@ class QwenVLDetector:
     """
 
     # Default model directory (7B) — overridden per-instance
-    QWEN_MODEL_DIR = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "Qwen")
+    QWEN_MODEL_DIR = os.path.join(MODELS_DIR, "Qwen")
     
     # 3B model directory
-    QWEN_SMALL_MODEL_DIR = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "QwenSmall")
+    QWEN_SMALL_MODEL_DIR = os.path.join(MODELS_DIR, "QwenSmall")
 
     # Prompt variants — the model picks the best one automatically
     # based on sensitivity.
@@ -2933,7 +3178,7 @@ class QwenVLDetector:
     def __init__(self, sensitivity="normal", device=None,
                  gpu_pipe=None, model_variant="7b"):
         self.sensitivity = sensitivity
-        self.device = device or ("cuda:0" if TORCH_CUDA else "cpu")
+        self.device = device or get_torch_device()
         self.model_variant = model_variant  # "7b" or "3b"
         self.model = None
         self.processor = None
@@ -2956,7 +3201,7 @@ class QwenVLDetector:
             from PIL import Image as _Image  # noqa: F401
 
             # ── CUDA performance tuning ──────────────────────────
-            if _torch.cuda.is_available():
+            if _torch.cuda.is_available() and not TORCH_ROCM:
                 # Enable cuDNN auto-tuner for consistent input shapes
                 _torch.backends.cudnn.benchmark = True
                 # Use TF32 for faster matmuls on Ampere+ (compute 8.0+)
@@ -3005,7 +3250,7 @@ class QwenVLDetector:
             self.model.eval()
 
             # Ensure all parameters are in float16 on GPU for max speed
-            if _torch.cuda.is_available():
+            if TORCH_ACCEL:
                 self.model = self.model.half()
 
 
@@ -3090,7 +3335,7 @@ class QwenVLDetector:
             self.processor = None
         import gc
         gc.collect()
-        if TORCH_CUDA:
+        if TORCH_ACCEL:
             import torch as _torch
             _torch.cuda.empty_cache()
 
@@ -3131,8 +3376,7 @@ class TinyLLaVADetector:
     """
 
     MODEL_DIR = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "TinyLLaVA-Phi-2-SigLIP-3.1B")
+        MODELS_DIR, "TinyLLaVA-Phi-2-SigLIP-3.1B")
 
     # Phi-2 chat preamble, matching the checkpoint's conv_phi_v0.
     SYSTEM_PROMPT = (
@@ -3161,7 +3405,7 @@ class TinyLLaVADetector:
 
     def __init__(self, sensitivity="normal", device=None):
         self.sensitivity = sensitivity
-        self.device = device or ("cuda:0" if TORCH_CUDA else "cpu")
+        self.device = device or get_torch_device()
         self.model = None          # PhiForCausalLM
         self.vision_tower = None   # SiglipVisionModel
         self.connector = None      # nn.Sequential MLP
@@ -3197,7 +3441,7 @@ class TinyLLaVADetector:
                 os.path.join(self.MODEL_DIR, "config.json"),
                 encoding="utf-8"))
 
-            if _torch.cuda.is_available():
+            if _torch.cuda.is_available() and not TORCH_ROCM:
                 _torch.backends.cudnn.benchmark = True
                 _torch.backends.cuda.matmul.allow_tf32 = True
                 _torch.backends.cudnn.allow_tf32 = True
@@ -3420,7 +3664,7 @@ class TinyLLaVADetector:
                 setattr(self, attr, None)
         import gc
         gc.collect()
-        if TORCH_CUDA:
+        if TORCH_ACCEL:
             import torch as _torch
             _torch.cuda.empty_cache()
 
@@ -3465,9 +3709,9 @@ class NudityDetector:
         self.model = None
         self.gpu = gpu_pipe or GPUPipeline()
         self.imgsz = get_optimal_imgsz(
-            self.device, get_vram_gb() if TORCH_CUDA else 0.0)
+            self.device, get_vram_gb())
         self.batch_size = get_optimal_batch(
-            self.device, get_vram_gb() if TORCH_CUDA else 0.0)
+            self.device, get_vram_gb())
         
         # Determine model type based on the actual (non-cascade) model name.
         self.is_falcon_classifier = (
@@ -3497,7 +3741,8 @@ class NudityDetector:
         # before it commits to a censor verdict.  0 disables voting (YOLO and
         # ONNX paths decide per frame).  TinyLLaVA votes over 3.
         self.vlm_num_samples = (
-            TinyLLaVADetector.NUM_SAMPLES if self.is_tinyllava else 0)
+            TinyLLaVADetector.NUM_SAMPLES if self.is_tinyllava
+            else QwenVLDetector.NUM_SAMPLES if self.is_qwen_vl else 0)
 
         presets = {
             "conservative": {
@@ -3553,11 +3798,11 @@ class NudityDetector:
     FALCON_NSFW_INDEX = 1     # softmax index for the NSFW class
 
     def _resolve_local(self, filename: str) -> str:
-        """Find a bundled model next to vnc.py, else on disk/PATH."""
-        base = os.path.dirname(os.path.abspath(__file__))
-        cand = os.path.join(base, filename)
-        if os.path.isfile(cand):
-            return cand
+        """Find a bundled model in models/, else on disk/PATH."""
+        for cand in (os.path.join(MODELS_DIR, filename),
+                     os.path.join(BASE_DIR, filename)):
+            if os.path.isfile(cand):
+                return cand
         if os.path.isfile(filename):
             return filename
         found = shutil.which(filename)
@@ -3565,7 +3810,8 @@ class NudityDetector:
             return found
         raise FileNotFoundError(
             f"Model file not found: {filename}\n\n"
-            f"Expected it next to vnc.exe:\n  {cand}")
+            f"Expected it in models/ next to vnc.exe:\n"
+            f"  {os.path.join(MODELS_DIR, filename)}")
 
     def _load_falcon_onnx(self):
         """Load the quantized FALCON-S NSFW ONNX classifier."""
@@ -3574,14 +3820,8 @@ class NudityDetector:
         path = self._resolve_local(self.model_size)
         self.model_path = path
 
-        providers = []
-        if TORCH_CUDA:
-            providers.append("CUDAExecutionProvider")
-        providers.append("CPUExecutionProvider")
-
         try:
-            self.model = ort.InferenceSession(
-                path, providers=providers)
+            self.model = make_ort_session(path)
         except Exception as e:
             raise RuntimeError(
                 f"Could not load '{self.model_size}': {e}\n\n"
@@ -3594,8 +3834,7 @@ class NudityDetector:
         self._onnx_input_shape = self.model.get_inputs()[0].shape
         self._onnx_imgsz = self.FALCON_IMGSZ
 
-        active = self.model.get_providers()
-        self._onnx_use_cuda = "CUDAExecutionProvider" in active
+        self._onnx_use_cuda = is_ort_gpu_active(self.model)
 
     def _classify_falcon(self, frame: np.ndarray) -> tuple:
         """Return (nsfw_probability, not_nsfw_probability)."""
@@ -3627,31 +3866,21 @@ class NudityDetector:
     def _load_onnx(self):
         import onnxruntime as ort
 
-        onnx_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            self.model_size)
+        onnx_path = self._resolve_local(self.model_size)
 
-        providers = []
-        if TORCH_CUDA:
-            providers.append("CUDAExecutionProvider")
-        providers.append("CPUExecutionProvider")
-
-        self.model = ort.InferenceSession(
-            onnx_path, providers=providers)
+        self.model = make_ort_session(onnx_path)
         self._onnx_input_name = self.model.get_inputs()[0].name
         self._onnx_input_shape = self.model.get_inputs()[0].shape
         # Extract expected imgsz from input shape [1, 3, H, W]
         self._onnx_imgsz = self._onnx_input_shape[2]
 
-        active = self.model.get_providers()
-        # Store for detection
-        self._onnx_use_cuda = "CUDAExecutionProvider" in active
+        self._onnx_use_cuda = is_ort_gpu_active(self.model)
 
     def _load_tinyllava(self):
         """Load TinyLLaVA-Phi-2-SigLIP-3.1B vision-language model."""
         self._tinyllava_detector = TinyLLaVADetector(
             sensitivity=self.sensitivity,
-            device="cuda:0" if TORCH_CUDA else "cpu",
+            device=get_torch_device(),
         )
         self._tinyllava_detector.load()
         # Sentinel so load() doesn't re-enter; the real model lives in
@@ -3662,7 +3891,7 @@ class NudityDetector:
         """Load Qwen2.5-VL vision-language model (7B or 3B)."""
         self._qwen_detector = QwenVLDetector(
             sensitivity=self.sensitivity,
-            device="cuda:0" if TORCH_CUDA else "cpu",
+            device=get_torch_device(),
             model_variant=self.qwen_variant,
         )
         self._qwen_detector.load()
@@ -3671,7 +3900,11 @@ class NudityDetector:
 
     def _load_nsfw_model(self):
         """Load erax_nsfw_yolo11m model for NSFW detection."""
-        self.model = YOLO(self.model_size)
+        try:
+            _path = self._resolve_local(self.model_size)
+        except FileNotFoundError:
+            _path = self.model_size
+        self.model = YOLO(_path)
         if self.device != "cpu":
             try:
                 self.model.to(
@@ -3712,7 +3945,17 @@ class NudityDetector:
         return detections
 
     def _load_yolo(self):
-        self.model = YOLO(self.model_size)
+        # Bare torchvision names ("yolov8n") have no extension and are
+        # downloaded on demand by ultralytics; bundled .pt files live
+        # in models/ and must be resolved to an absolute path.
+        if self.model_size.lower().endswith((".pt", ".onnx")):
+            try:
+                _path = self._resolve_local(self.model_size)
+            except FileNotFoundError:
+                _path = self.model_size
+        else:
+            _path = self.model_size
+        self.model = YOLO(_path)
         if self.device != "cpu":
             try:
                 self.model.to(
@@ -5928,10 +6171,15 @@ class BatchReviewDialog(QDialog):
         self.scroll.verticalScrollBar().setValue(0)
         self._update_count()
 
+    def _record_decision(self, item):
+        if item.decision is not None:
+            self._done_decisions[round(item.hit.time_sec, 1)] = not item.decision
+
     def _remove_decided(self):
         """Remove all decided items from the list, scroll to top."""
         to_remove = [it for it in self._items if it.decision is not None]
         for it in to_remove:
+            self._record_decision(it)
             self._items.remove(it)
             self.list_layout.removeWidget(it)
             it.deleteLater()
@@ -5962,6 +6210,7 @@ class BatchReviewDialog(QDialog):
     def _remove_single(self, item):
         """Remove one item from the list and scroll to top."""
         if item in self._items:
+            self._record_decision(item)
             self._items.remove(item)
             self.list_layout.removeWidget(item)
             item.deleteLater()
@@ -6086,6 +6335,7 @@ class ProcessWorker(QThread):
         self.sample_fps = 2.0
         self.padding = 2.0
         self.censor_color = "__remove__"
+        self.manual_segments = []  # [CensorSegment]; set => skip detection, cut only these
         self.review_enabled = True
         self.batch_size = 1
 
@@ -6171,8 +6421,10 @@ class ProcessWorker(QThread):
 
     def run(self):
         self._job_start_time = time.time()
+        self._job_ok = False
         try:
             self._run()
+            self._job_ok = True
         except ProcessCancel:
             self.log_signal.emit("[CANCELLED] Job aborted.", "warn")
         except Exception as e:
@@ -6188,9 +6440,14 @@ class ProcessWorker(QThread):
                 pass
             FFmpeg.kill_all("job-finished")
             self._review_lock.set()
-            self.finished_signal.emit(not self.cancel_event.is_set(),
-                                      "Cancelled" if self.cancel_event.is_set()
-                                      else "Complete ✔")
+            # Previously this was `not cancel_event.is_set()`, so an
+            # exception in encoding (or a silently-aborted build, e.g.
+            # every segment removed) was still reported as success and
+            # the GUI showed "Job finished." with no output file.
+            self.finished_signal.emit(
+                self._job_ok and not self.cancel_event.is_set(),
+                "Cancelled" if self.cancel_event.is_set()
+                else ("Complete ✔" if self._job_ok else "Failed ✗"))
 
     def _run(self):
         ff = self._ff = FFmpeg()
@@ -6209,7 +6466,7 @@ class ProcessWorker(QThread):
             f"  Device: {get_device_label()}", "dim")
 
         device = get_device()
-        vram_gb = get_vram_gb() if TORCH_CUDA else 0.0
+        vram_gb = get_vram_gb()
         imgsz = get_optimal_imgsz(device, vram_gb)
 
         self.log_signal.emit(
@@ -6232,6 +6489,12 @@ class ProcessWorker(QThread):
             self.log_signal.emit(
                 f"{hdr_msg} — metadata will be preserved", "peach")
 
+        # ── Manual censor: no detection/review — cut the
+        # user-specified segment(s) via the identical encode path ──
+        if self.manual_segments:
+            self._run_manual(ff, info)
+            return
+
         # ── Init GPU pipeline ────────────────────────────────
         gpu = GPUPipeline()
         # Note: With best.onnx, detection is GPU-accelerated via
@@ -6246,9 +6509,9 @@ class ProcessWorker(QThread):
             or "yolov9_nsfw" in self.model_size)
 
         if _is_tinyllava:
-            if TORCH_CUDA:
+            if TORCH_ACCEL:
                 self.log_signal.emit(
-                    "TinyLLaVA-Phi-2-SigLIP-3.1B on CUDA (float16)",
+                    f"TinyLLaVA-Phi-2-SigLIP-3.1B on {'ROCm/HIP (AMD)' if TORCH_ROCM else 'CUDA'} (float16)",
                     "success")
                 self.log_signal.emit(
                     "  ~0.1s per frame — majority-votes 3 frames",
@@ -6259,9 +6522,9 @@ class ProcessWorker(QThread):
                     "warn")
         elif _is_qwen:
             _qwen_name = "Qwen2.5-VL-3B" if self.model_size == "qwen2.5-vl-3b" else "Qwen2.5-VL-7B"
-            if TORCH_CUDA:
+            if TORCH_ACCEL:
                 self.log_signal.emit(
-                    f"{_qwen_name} on CUDA (bfloat16)",
+                    f"{_qwen_name} on {'ROCm/HIP (AMD)' if TORCH_ROCM else 'CUDA'} (bfloat16)",
                     "success")
                 self.log_signal.emit(
                     "  ~2-4s per frame — expect slower analysis" if "3B" in _qwen_name else "  ~1-3s per frame — expect slower analysis",
@@ -6272,13 +6535,16 @@ class ProcessWorker(QThread):
                     "consider using a GPU",
                     "warn")
         elif _uses_onnx:
-            if TORCH_CUDA:
+            if ORT_DIRECTML:
                 self.log_signal.emit(
-                    "ONNX Runtime CUDA active (GPU detection)",
-                    "success")
+                    "ONNX Runtime DirectML active (GPU detection)", "success")
+            elif TORCH_CUDA:
+                self.log_signal.emit(
+                    "ONNX Runtime CUDA active (GPU detection)", "success")
             else:
                 self.log_signal.emit(
-                    "ONNX Runtime: CPU mode (no CUDA)", "warn")
+                    "ONNX Runtime: CPU mode (no GPU provider; "
+                    "install onnxruntime-directml for AMD)", "warn")
             # Quantized graphs are int8/CPU-oriented; note if CUDA
             # was requested but silently unavailable.
             if "falconsai" in self.model_size:
@@ -6595,7 +6861,11 @@ class ProcessWorker(QThread):
 
             for hit in self.all_hits:
                 time_key = round(hit.time_sec, 1)
-                should_exclude = review_results.get(time_key, True)
+                if time_key not in review_results:
+                    self.log_signal.emit(
+                        f"  [warn] no review decision for {ff.ts(hit.time_sec)}"
+                        " — censoring by default", "warn")
+                should_exclude = review_results.get(time_key, False)
 
                 if not should_exclude:
                     filtered_hits.append(hit)
@@ -6671,6 +6941,16 @@ class ProcessWorker(QThread):
             progress_cb=enc_prog,
             cancel=self.cancel_event)
 
+        if not os.path.exists(self.output_path):
+            # build_censored_video() returns quietly when e.g. every
+            # segment was removed in __remove__ mode (no KEEP strips
+            # survive) or every strip failed. Surface it as a failure
+            # instead of "COMPLETE" with no file.
+            raise RuntimeError(
+                "Encoding finished but no output file was produced "
+                f"({self.output_path!r}) — all segments may have been "
+                "removed in REMOVE mode; lower Padding or EXCLUDE "
+                "some hits and retry.")
         self.progress_signal.emit(100)
         self._emit_time(100)
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -6692,6 +6972,69 @@ class ProcessWorker(QThread):
             tc = sum(s.duration for s in segments)
             self.log_signal.emit(
                 f"  Total censored: {tc:.2f}s", "dim")
+        self.log_signal.emit("=" * 55, "success")
+
+    def _run_manual(self, ff, info):
+        """Manual censor: remove self.manual_segments from the video.
+
+        Same steps as the automatic path's Pass 3 (encode): validates /
+        clamps the range, calls FFmpeg.build_censored_video() with
+        color="__remove__" (cut-out mode), same progress / existence
+        checks. No model is loaded and the input file is never touched.
+        """
+        segments = []
+        for seg in sorted(self.manual_segments, key=lambda s: s.start):
+            start = max(0.0, min(float(seg.start), info.duration))
+            end = max(start, min(float(seg.end), info.duration))
+            if end > start:
+                segments.append(CensorSegment(start, end))
+        if not segments:
+            raise ValueError(
+                "Manual range is empty or outside the video duration "
+                f"({ff.ts(info.duration)}).")
+        # Merge overlaps / adjacencies, as _build_segments does.
+        merged = []
+        for seg in segments:
+            if merged and seg.start <= merged[-1].end + 0.05:
+                merged[-1] = CensorSegment(merged[-1].start,
+                                           max(merged[-1].end, seg.end))
+            else:
+                merged.append(seg)
+        segments = merged
+        self.censor_color = "__remove__"
+        total = sum(s.duration for s in segments)
+        self.log_signal.emit("\nManual censor — removing:", "info")
+        for i, seg in enumerate(segments, 1):
+            self.log_signal.emit(
+                f"    {i}. {ff.ts(seg.start)} \u2192 {ff.ts(seg.end)} "
+                f"({seg.duration:.2f}s)", "peach")
+        self.log_signal.emit(f"  Total removed: {total:.2f}s", "warn")
+        self.log_signal.emit("\nEncoding censored video...", "info")
+        self.status_signal.emit("Encoding...")
+        self.progress_signal.emit(0)
+        def enc_prog(pct):
+            if self.cancel_event.is_set():
+                raise ProcessCancel()
+            _p = 50 + pct * 0.5
+            self.progress_signal.emit(_p)
+            self._emit_time(_p)
+        ff.build_censored_video(
+            input_path=self.input_path, output_path=self.output_path,
+            segments=segments, color=self.censor_color,
+            log_cb=lambda m: self.log_signal.emit(m, "dim"),
+            progress_cb=enc_prog, cancel=self.cancel_event)
+        if not os.path.exists(self.output_path):
+            raise RuntimeError(
+                "Encoding finished but no output file was produced "
+                f"({self.output_path!r}) — all segments may have been "
+                "removed; the range covers the whole video.")
+        self.progress_signal.emit(100)
+        self._emit_time(100)
+        self.log_signal.emit("\n" + "=" * 55, "success")
+        self.log_signal.emit("COMPLETE (manual censor)", "success")
+        self.log_signal.emit("=" * 55, "success")
+        self.log_signal.emit(f"  Segments: {len(segments)}", "dim")
+        self.log_signal.emit(f"  Total removed: {total:.2f}s", "dim")
         self.log_signal.emit("=" * 55, "success")
 
     @staticmethod
@@ -6729,6 +7072,96 @@ class ProcessWorker(QThread):
             else:
                 merged.append(seg)
         return merged
+
+
+class ManualCensorDialog(QDialog):
+    """Pick a HH:MM:SS start/end range to cut out. Cancel = no-op."""
+
+    @staticmethod
+    def _parse_ts(text):
+        """'MM:SS' / 'HH:MM:SS' / plain seconds -> float, or None."""
+        try:
+            text = str(text).strip()
+            if not text:
+                return None
+            if ":" not in text:
+                v = float(text)
+                return v if v >= 0 else None
+            parts = [int(x) for x in text.split(":")]
+            if len(parts) == 2:
+                m, s = parts
+                if m < 0 or not 0 <= s < 60:
+                    return None
+                return m * 60.0 + s
+            if len(parts) == 3:
+                h, m, s = parts
+                if h < 0 or not 0 <= m < 60 or not 0 <= s < 60:
+                    return None
+                return h * 3600.0 + m * 60.0 + s
+        except ValueError:
+            pass
+        return None
+
+    @staticmethod
+    def _fmt_ts(sec):
+        sec = max(0, int(round(sec)))
+        h, rem = divmod(sec, 3600); m, s = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{s:02d}"
+
+    def __init__(self, duration=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Manual Censor")
+        self.setModal(True)
+        self.setMinimumWidth(360)
+        self._duration = duration  # seconds, or None if unknown
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Remove this range from the video (it is cut out, "
+            "not blurred). The input file is left untouched."))
+        grid = QHBoxLayout()
+        self.start_edit = QLineEdit("00:00:00")
+        self.end_edit = QLineEdit("00:00:00")
+        for w in (self.start_edit, self.end_edit):
+            w.setPlaceholderText("HH:MM:SS")
+            w.textChanged.connect(self._update_duration)
+        grid.addWidget(QLabel("Start:")); grid.addWidget(self.start_edit)
+        grid.addWidget(QLabel("End:")); grid.addWidget(self.end_edit)
+        layout.addLayout(grid)
+        if duration:
+            layout.addWidget(QLabel(f"Video duration: {self._fmt_ts(duration)}"))
+        self.duration_label = QLabel("")
+        layout.addWidget(self.duration_label)
+        row = QHBoxLayout()
+        self.btn_start = QPushButton("Start")
+        self.btn_start.setStyleSheet(
+            "background:#f38ba8; color:#1e1e2e; font-weight:bold; padding:8px;")
+        self.btn_start.clicked.connect(self._on_start)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setStyleSheet("padding:8px;")
+        self.btn_cancel.clicked.connect(self.reject)  # close, do nothing
+        row.addWidget(self.btn_start); row.addWidget(self.btn_cancel)
+        layout.addLayout(row)
+        self._update_duration()
+
+    def _update_duration(self):
+        s, e = self._parse_ts(self.start_edit.text()), self._parse_ts(self.end_edit.text())
+        self.duration_label.setText(
+            f"Duration to remove: {self._fmt_ts(e - s)}" if (s is not None and e is not None and e > s) else "")
+
+    def _on_start(self):
+        s, e = self._parse_ts(self.start_edit.text()), self._parse_ts(self.end_edit.text())
+        if s is None or e is None:
+            QMessageBox.warning(self, "Invalid time", "Enter times as HH:MM:SS (or MM:SS)."); return
+        if e <= s:
+            QMessageBox.warning(self, "Invalid range", "End time must be after the start time."); return
+        if self._duration is not None and e > self._duration:
+            QMessageBox.warning(self, "Invalid range",
+                f"End time exceeds the video duration ({self._fmt_ts(self._duration)})."); return
+        self._range = (s, e)
+        self.accept()
+
+    def get_range(self):
+        return getattr(self, "_range", None)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -7013,7 +7446,7 @@ class MainWindow(QMainWindow):
         # Flag bundled models whose file is missing, so the dropdown
         # never silently offers something that will fail at runtime.
         self._missing_models = set()
-        _base = os.path.dirname(os.path.abspath(__file__))
+        _base = MODELS_DIR
         for _m in MODELS:
             # Handle cascade presets: check both VLM and pre-filter deps
             if "+" in _m:
@@ -7091,7 +7524,7 @@ class MainWindow(QMainWindow):
                     "lower = faster, higher = more accurate")
 
         self.padding_spin = QDoubleSpinBox()
-        self.padding_spin.setRange(0.0, 5.0)
+        self.padding_spin.setRange(0.0, 20.0)
         self.padding_spin.setValue(2.0)
         self.padding_spin.setSingleStep(0.1)
         self.padding_spin.setSuffix(" sec")
@@ -7132,6 +7565,16 @@ class MainWindow(QMainWindow):
             "padding:11px; font-size:13px;")
         self.btn_start.clicked.connect(self._start)
         al.addWidget(self.btn_start)
+
+        self.btn_manual = QPushButton("✂  MANUAL CENSOR")
+        self.btn_manual.setStyleSheet(
+            "background:#f9e2af; color:#1e1e2e; font-weight:bold; "
+            "padding:11px; font-size:13px;")
+        self.btn_manual.setToolTip(
+            "Cut a start/end time range out of the video, "
+            "without running detection.")
+        self.btn_manual.clicked.connect(self._show_manual_censor)
+        al.addWidget(self.btn_manual)
 
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -7273,14 +7716,14 @@ class MainWindow(QMainWindow):
                 "Qwen2.5-VL-7B = vision-language model. "
                 "Most accurate but slowest (~1-3s/frame). "
                 "Requires ~16 GB VRAM. Model files must be "
-                "in the 'Qwen/' folder next to vnc.exe.",
+                "in the 'models/Qwen/' folder next to vnc.exe.",
                 "info")
         elif name == "qwen2.5-vl-3b":
             self._log_msg(
                 "Qwen2.5-VL-3B = smaller, faster vision-language model. "
                 "Good accuracy (~2-4s/frame). "
                 "Requires ~8 GB VRAM. Model files must be "
-                "in the 'QwenSmall/' folder next to vnc.exe.",
+                "in the 'models/QwenSmall/' folder next to vnc.exe.",
                 "info")
         elif name == "tinyllava-phi2-siglip-3.1b":
             self._log_msg(
@@ -7437,7 +7880,7 @@ class MainWindow(QMainWindow):
 
         # Auto-set batch size
         device = get_device()
-        vram_gb = get_vram_gb() if TORCH_CUDA else 0.0
+        vram_gb = get_vram_gb()
         self.worker.batch_size = get_optimal_batch(device, vram_gb)
 
         self.worker.log_signal.connect(self._on_log)
@@ -7455,6 +7898,48 @@ class MainWindow(QMainWindow):
         self.btn_pause.setText("⏸ Pause")
 
         self._log_msg("=" * 50, "dim")
+        self.worker.start()
+
+    def _show_manual_censor(self):
+        """Open Manual Censor dialog; on Start, run the manual job."""
+        inp = self.input_edit.text().strip()
+        out = self.output_edit.text().strip()
+        if not inp or not os.path.exists(inp):
+            QMessageBox.warning(self, "Error", "Select an existing input video first."); return
+        if not out:
+            QMessageBox.warning(self, "Error", "Set an output path."); return
+        if os.path.abspath(inp) == os.path.abspath(out):
+            QMessageBox.warning(self, "Error", "Output must differ from input."); return
+        try:
+            FFmpeg()
+        except FileNotFoundError as e:
+            QMessageBox.critical(self, "FFmpeg Missing", str(e)); return
+        duration = getattr(self._probe_info, "duration", None) if self._probe_info else None
+        dlg = ManualCensorDialog(duration=duration, parent=self)
+        if dlg.exec() != QDialog.Accepted:  # Cancel / X: do nothing
+            return
+        rng = dlg.get_range()
+        if not rng:
+            return
+        self.worker = ProcessWorker(self)
+        self._worker_alive = self.worker
+        self.worker.input_path = inp
+        self.worker.output_path = out
+        self.worker.censor_color = "__remove__"
+        self.worker.manual_segments = [CensorSegment(rng[0], rng[1])]
+        self.worker.log_signal.connect(self._on_log)
+        self.worker.progress_signal.connect(self._on_progress)
+        self.worker.time_signal.connect(self._on_time)
+        self.worker.status_signal.connect(self._on_status)
+        self.worker.finished_signal.connect(self._on_worker_done)
+        self.worker.batch_review_signal.connect(self._show_batch_review)
+        self._set_running_ui(True)
+        self.btn_open.setEnabled(False)
+        self.progress_bar.setValue(0)
+        self.elapsed_label.setText("⏱ 00:00")
+        self.remaining_label.setText("⌛ --:--")
+        self.btn_pause.setText("⏸ Pause")
+        self._log_msg(f"Manual censor: removing {rng[0]:.2f}s → {rng[1]:.2f}s", "warn")
         self.worker.start()
 
     def _toggle_pause(self):
@@ -7537,6 +8022,7 @@ class MainWindow(QMainWindow):
 
     def _set_running_ui(self, running: bool):
         self.btn_start.setEnabled(not running)
+        self.btn_manual.setEnabled(not running)
         self.btn_pause.setEnabled(running)
         self.btn_stop.setEnabled(running)
         self.input_edit.setReadOnly(running)

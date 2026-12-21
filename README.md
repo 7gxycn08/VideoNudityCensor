@@ -11,27 +11,34 @@ GPU-accelerated automated nudity detection and censorship for video files with i
 - **Voice-aligned subtitle remapping** — subtitles are no longer remapped from measured strip durations alone. After concatenation, audio from the original and output is compared with a voice-activity-detection (VAD) energy-envelope cross-correlation, drift is corrected when needed, and the remapped tracks are muxed back into the finished file.
 - **Blur strength slider fixed** — the slider now controls *both* the whole-frame blur and precise body-part blurs (previously precise regions were always at full strength and ignored the slider). A whole-frame blur is always applied, with precise regions blurred on top. Slider steps are now 1% for both arrow-key and page keys, and changing it re-blurs every item.
 - **UI responsiveness** — review-item button presses defer UI refreshes via `QTimer.singleShot(0, …)` so rapid clicking no longer blocks the main thread.
+- **Manual Censor** — cut a start/end time range (`HH:MM:SS`) out of a video without running detection. It reuses the same strip/encode pipeline as automatic removal, including measured strip durations and voice-aligned subtitle remapping; Cancel leaves the input untouched.
+- **AMD support** — ROCm/HIP PyTorch is detected as a GPU backend, ONNX runs via DirectML (`onnxruntime-directml`) on AMD/Windows, and re-encoding uses AMF hardware encoders where available. On launch the app auto-switches the `.venv` between `onnxruntime-gpu` and `onnxruntime-directml` to match the detected GPU.
+- **Models under `models/`** — bundled single-file models live in `models/*.pt` / `*.onnx`, multi-file models in `models/Qwen/`, `models/QwenSmall/` and `models/TinyLLaVA-Phi-2-SigLIP-3.1B/`.
+- **Fixes** — job success is only reported when encoding actually produced an output file; review decisions are recorded even when a dialog closes early; segments are clamped to the video duration; per-track subtitle codec selection (ASS vs. SubRip) is handled correctly.
 
 ## Features
 
 - **Multiple Detection Models**: YOLOv8 (person detection), NudeNet ONNX (body parts), YOLO11 NSFW, Qwen2.5-VL (7B/3B vision-language models), TinyLLaVA-Phi-2-SigLIP — plus six **cascade presets** combining a fast pre-filter with a VLM verdict
-- **GPU Acceleration**: CUDA support for OpenCV, PyTorch, and ONNX Runtime with automatic CPU fallback
+- **GPU Acceleration**: CUDA (NVIDIA), ROCm/HIP (AMD PyTorch), and DirectML (AMD/Intel ONNX) support for PyTorch/ONNX Runtime, with automatic CPU fallback
 - **Batched Inference**: Native batch paths for erax YOLO, NudeNet ONNX (letterboxed, with IoU-0.45 NMS), and the FALCON classifier; VRAM-aware batch sizing; producer–consumer decoding/inference overlap
 - **Interactive Review**: Batch review dialog to approve/exclude each detection before encoding, with async, model-aware blur previews
-- **Quality Preservation**: Strip-based processing keeps clean segments untouched; hardware-accelerated encoding (NVENC) when available
+- **Quality Preservation**: Strip-based processing keeps clean segments untouched; hardware-accelerated encoding (NVENC on NVIDIA, AMF on AMD) when available
+- **Manual Censor**: Cut any `HH:MM:SS` start/end range out of a video without detection — same strip encoding, subtitle extraction, and voice-aligned subtitle remapping as automatic removal
 - **HDR Support**: Preserves HDR metadata (HDR10, HLG, Dolby Vision) and multi-stream videos
+- **Manual Censor**: `ManualCensorDialog` (HH:MM:SS start/end) feeding `ProcessWorker._run_manual()`, which skips detection and calls the same `FFmpeg.build_censored_video()` REMOVE pipeline
 - **Voice-Aligned Subtitles**: VAD cross-correlation of original vs. output audio corrects subtitle drift after cutting; all text subtitle tracks are remapped and muxed back in
 - **Smart Blurring**: Model-aware blur strategies with precise body-part detection for preview thumbnails, both layers scaled by one strength slider
 
 ## Requirements
 
 ```bash
-pip install PySide6 opencv-python ultralytics numpy Pillow torch onnxruntime-gpu
+pip install PySide6 opencv-python ultralytics numpy Pillow torch onnxruntime-gpu  # NVIDIA
+# AMD/Windows (DirectML for ONNX):  pip install onnxruntime-directml
 ```
 
 **System Dependencies:**
 - FFmpeg (must be on PATH)
-- CUDA-capable NVIDIA GPU (recommended, falls back to CPU)
+- NVIDIA GPU (CUDA, recommended) or AMD GPU (ROCm PyTorch / DirectML ONNX / AMF encoding); falls back to CPU
 - Windows 10/11 or Linux
 
 ## Usage
@@ -51,6 +58,12 @@ python vnc.py
 4. **Start Processing**: Analyze video and detect nudity
 5. **Review Detections** (optional): Approve or exclude each detection with blurred previews
 6. **Encode Output**: Censored segments are removed; clean parts preserved, then subtitles are voice-aligned and muxed in
+
+### Manual Censor
+
+1. Select an input video and output path as usual.
+2. Click **✂ MANUAL CENSOR** and enter a start and end time (`HH:MM:SS`; `MM:SS` and plain seconds also work).
+3. **Start** cuts exactly that range out; **Cancel** closes the dialog and changes nothing. No model is loaded and no detection or review is run — the range is encoded through the same `build_censored_video` REMOVE path, so subtitles after the cut are remapped via the measured-strip-duration + voice-alignment steps.
 
 ## Detection Models
 
@@ -113,7 +126,7 @@ Preview thumbnails use intelligent blur regions:
 - The slider (0% = no blur, 100% = full blur, default 90%) scales *both* layers: precise regions use `round(3 × strength)` Gaussian passes and are blended with the original by strength, and moving it re-blurs all reviewed items (debounced by 150 ms)
 
 ### Hardware Encoding
-Automatically selects NVENC hardware encoders (h264_nvenc, hevc_nvenc) when CUDA is available. Falls back to software encoders (libx264, libx265) with automatic retry on failure.
+Automatically selects NVENC hardware encoders (h264_nvenc, hevc_nvenc) on CUDA, or AMF encoders (h264_amf, hevc_amf, av1_amf) on AMD/ROCm, after verifying the encoder exists in the installed FFmpeg build. Falls back to software encoders (libx264, libx265) with automatic retry on failure. On launch, the app detects the GPU and swaps the `.venv` between `onnxruntime-gpu` and `onnxruntime-directml` if needed (set `VNC_AUTO_SWITCH_DONE=1` to suppress).
 
 ### Voice-Aligned Subtitle Remapping
 The v4.2 pipeline extracts mono 16 kHz PCM audio from both the source and the concatenated output, computes normalized RMS energy envelopes (50 ms windows, 10 ms hop), and finds the global offset by cross-correlation. If the voice-derived offset disagrees with the measured-strip-duration map by more than 0.5 s, the map is progressively corrected; otherwise the measured map is trusted. Files with no usable audio, very short audio (< 5 s), or low-confidence correlation fall back safely to the measured-duration map. Remapped ASS tracks are skipped for MP4/MOV containers, which cannot hold them.
@@ -124,7 +137,7 @@ Settings are controlled via the GUI:
 - **Model**: Detection model selection, including cascade presets
 - **Sensitivity**: Detection threshold (conservative → aggressive)
 - **Analysis FPS**: Sampling rate (lower = faster, higher = more accurate)
-- **Padding**: Extra time added around censored segments (0–5 seconds)
+- **Padding**: Extra time added around censored segments (0–20 seconds)
 - **Review Window**: Enable/disable manual review before encoding
 - **Blur Strength**: Preview blur intensity (0–100%, default 90%); controls both whole-frame and precise-region blur
 
